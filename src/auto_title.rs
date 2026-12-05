@@ -422,6 +422,8 @@ pub struct AgyTitles {
     pub dir: Option<PathBuf>,
     stamps: Vec<Stamp>,
     titles: HashMap<String, String>,
+    /// pane id -> (when asked, the conversation its agy holds).
+    presence: HashMap<String, (Instant, Option<String>)>,
 }
 
 impl Default for AgyTitles {
@@ -432,7 +434,7 @@ impl Default for AgyTitles {
 
 impl AgyTitles {
     pub fn new(dir: Option<PathBuf>) -> AgyTitles {
-        AgyTitles { dir, stamps: Vec::new(), titles: HashMap::new() }
+        AgyTitles { dir, stamps: Vec::new(), titles: HashMap::new(), presence: HashMap::new() }
     }
 
     pub fn title(&mut self, session_id: &str) -> String {
@@ -452,6 +454,30 @@ impl AgyTitles {
             self.titles = Self::from_database(&database).unwrap_or_else(|| Self::from_index(&index));
         }
         self.titles.get(session_id).cloned().unwrap_or_default()
+    }
+
+    /// The conversation the pane's agy has open, from its presence lock;
+    /// None when it holds no lock, or more than one.
+    pub fn open_conversation(&mut self, client: &mut crate::client::HerdrClient, pane_id: &str) -> Option<String> {
+        if let Some((at, found)) = self.presence.get(pane_id) {
+            if at.elapsed() < if found.is_some() { PRESENCE_TTL } else { PRESENCE_RETRY } {
+                return found.clone();
+            }
+        }
+        let presence = self.dir.clone().unwrap_or_else(agy_dir).join("presence");
+        let mut found: Vec<String> = Vec::new();
+        if let Ok(info) = client.process_info(pane_id) {
+            for pid in agy_pids(&info) {
+                for id in presence_locks(pid, &presence) {
+                    if !found.contains(&id) {
+                        found.push(id);
+                    }
+                }
+            }
+        }
+        let found = if found.len() == 1 { found.pop() } else { None };
+        self.presence.insert(pane_id.to_string(), (Instant::now(), found.clone()));
+        found
     }
 
     fn from_database(database: &Path) -> Option<HashMap<String, String>> {
@@ -501,6 +527,63 @@ impl AgyTitles {
         titles
     }
 }
+
+/// Conversations whose presence lock `pid` holds open. agy keeps
+/// `presence/<conversationId>.lock` open for the conversation it shows, from
+/// the moment it starts or resumes, before any prompt.
+#[cfg(unix)]
+fn presence_locks(pid: i64, presence: &Path) -> Vec<String> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(format!("/proc/{}/fd", pid)) {
+        paths.extend(entries.flatten().filter_map(|entry| std::fs::read_link(entry.path()).ok()));
+    } else {
+        let argv: Vec<String> = ["lsof", "-w", "-a", "-p", &pid.to_string(), "-Fn"].iter().map(|a| a.to_string()).collect();
+        if let Some(output) = crate::proc::run_capture(&argv, 2.0) {
+            let text = String::from_utf8_lossy(&output.stdout);
+            paths.extend(text.lines().filter_map(|line| line.strip_prefix('n')).map(PathBuf::from));
+        }
+    }
+    let canonical = std::fs::canonicalize(presence).ok();
+    let mut found: Vec<String> = Vec::new();
+    for path in paths {
+        let parent = path.parent();
+        if parent != Some(presence) && parent.map(Path::to_path_buf) != canonical {
+            continue;
+        }
+        let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".lock")) else { continue };
+        if is_session_id(id) && !found.iter().any(|f| f == id) {
+            found.push(id.to_string());
+        }
+    }
+    found
+}
+
+#[cfg(not(unix))]
+fn presence_locks(_pid: i64, _presence: &Path) -> Vec<String> {
+    Vec::new()
+}
+
+/// The pids of the agy processes `pane.process_info` names.
+fn agy_pids(process_info: &Value) -> Vec<i64> {
+    process_info
+        .get("foreground_processes")
+        .list_or_empty()
+        .iter()
+        .filter(|process| {
+            let name = process.get("name").as_str().unwrap_or("");
+            let argv0 = pyos::path_name(process.get("argv0").as_str().unwrap_or(""));
+            name == "agy" || argv0 == "agy"
+        })
+        .filter_map(|process| process.get("pid").as_int().and_then(|pid| i64::try_from(pid).ok()))
+        .collect()
+}
+
+/// How long a pane's presence answer is reused before asking again: briefly
+/// while agy is still starting, longer once a conversation is found, since
+/// each check runs `lsof` and Herdr's own report replaces it at agy's next
+/// prompt.
+const PRESENCE_RETRY: Duration = Duration::from_secs(5);
+const PRESENCE_TTL: Duration = Duration::from_secs(30);
 
 /// Case-insensitive match against an ASCII letter, as Python's re does it:
 /// simple case folding, plus the letters Unicode folds onto i, k and s.
@@ -937,7 +1020,40 @@ impl AutoTitles {
         Ok(result)
     }
 
+    /// Give agy panes Herdr has no session for the conversation their agy
+    /// holds open. Herdr learns agy's session only when agy is prompted, so a
+    /// resumed agy would otherwise keep its tab number until then.
+    fn fill_agy_sessions(&mut self, client: &mut TabStatus, snapshot: &Shared) {
+        let panes: Vec<String> = snapshot
+            .borrow()
+            .get("agents")
+            .list_or_empty()
+            .iter()
+            .filter(|agent| agent.get("agent").as_str() == Some("agy") && !agent.get("agent_session").truthy())
+            .filter_map(|agent| agent.get("pane_id").as_str().map(str::to_string))
+            .collect();
+        self.agy.presence.retain(|pane, _| panes.contains(pane));
+        for pane_id in panes {
+            let Some(id) = self.agy.open_conversation(&mut client.client.client, &pane_id) else { continue };
+            let mut session = Map::new();
+            session.insert("agent", Value::str("agy"));
+            session.insert("kind", Value::str("id"));
+            session.insert("value", Value::str(id));
+            session.insert("source", Value::str("paulmest.herdr-bar:presence"));
+            let mut current = snapshot.borrow_mut();
+            let Some(Value::List(agents)) = current.as_dict_mut().and_then(|s| s.get_mut("agents")) else { return };
+            for agent in agents.iter_mut() {
+                if agent.get("pane_id").as_str() == Some(pane_id.as_str()) {
+                    if let Value::Dict(agent) = agent {
+                        agent.insert("agent_session", Value::Dict(session.clone()));
+                    }
+                }
+            }
+        }
+    }
+
     fn apply_inner(&mut self, client: &mut TabStatus, mut snapshot: Shared, staging: Option<&Path>) -> Result<Shared> {
+        self.fill_agy_sessions(client, &snapshot);
         {
             let current = snapshot.borrow();
             let tabs = current.get("tabs").list_or_empty();
@@ -989,6 +1105,7 @@ impl AutoTitles {
             // again immediately before writing, including custom pane names.
             let attempt = (|| -> Result<bool> {
                 snapshot = client.snapshot()?;
+                self.fill_agy_sessions(client, &snapshot);
                 let fresh = candidates(&snapshot.borrow(), &self.owned, self.follow_new_sessions);
                 if fresh.iter().find(|(id, _)| *id == tab_id).map(|(_, c)| c) != Some(&candidate) {
                     return Ok(false);
@@ -1389,6 +1506,8 @@ mod tests {
             pub reads: usize,
             /// Change the session just before answering this read.
             pub edit_at: Option<(usize, Edit)>,
+            /// The answer to `pane.process_info`, when set.
+            pub process_info: Option<Value>,
         }
 
         pub struct Fake {
@@ -1421,6 +1540,7 @@ mod tests {
                     result(vec![("snapshot", state.snapshot.clone())])
                 }
                 "plugin.list" => result(vec![("plugins", Value::List(Vec::new()))]),
+                "pane.process_info" if state.process_info.is_some() => result(vec![("process_info", state.process_info.clone().unwrap())]),
                 "tab.rename" => {
                     let params = request.get("params");
                     let tab_id = params.get("tab_id").as_str().unwrap_or("").to_string();
@@ -1450,7 +1570,7 @@ mod tests {
             pub fn start(snapshot: Value) -> Fake {
                 let path = crate::testutil::socket_path();
                 let listener = UnixListener::bind(&path).unwrap();
-                let state = Arc::new(Mutex::new(State { snapshot, calls: Vec::new(), rename_error: None, reads: 0, edit_at: None }));
+                let state = Arc::new(Mutex::new(State { snapshot, calls: Vec::new(), rename_error: None, reads: 0, edit_at: None, process_info: None }));
                 let stop = Arc::new(AtomicBool::new(false));
                 let (shared, stopping) = (state.clone(), stop.clone());
                 let thread = std::thread::spawn(move || {
@@ -1913,6 +2033,37 @@ mod tests {
         t.apply();
         assert_eq!(t.calls().last().unwrap(), "Code Base Improvement Analysis, revised");
         assert!(!t.reader_called(), "Claude transcripts are not searched for agy");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resumed_agy_is_named_from_the_conversation_it_holds_open() {
+        let mut t = Titles::new();
+        t.agy();
+        t.drop_session(); // agy resumed and not prompted: Herdr has no session
+        t.agy_summary("Auto-Named Tabs Feature Comparison", "Compare auto-named tabs");
+        let pid = std::process::id() as i64;
+        t.fake.state.lock().unwrap().process_info =
+            Some(json(&format!(r#"{{"pane_id": "w1:p9", "foreground_processes": [{{"pid": {}, "name": "agy", "argv0": "agy"}}]}}"#, pid)));
+        t.apply();
+        assert!(t.calls().is_empty(), "no presence lock held yet");
+        let presence = t.agy_dir().join("presence");
+        std::fs::create_dir_all(&presence).unwrap();
+        let _lock = File::create(presence.join(format!("{}.lock", SESSION))).unwrap();
+        t.titles.agy.presence.clear(); // skip the cache's wait
+        t.apply();
+        assert_eq!(t.calls(), vec!["Auto-Named Tabs Feature Comparison".to_string()]);
+    }
+
+    #[test]
+    fn agy_pids_come_from_agy_foreground_processes() {
+        let info = pyjson::loads(
+            r#"{"foreground_processes": [{"pid": 7, "name": "agy", "argv0": "agy"}, {"pid": 8, "name": "zsh", "argv0": "-zsh"},
+                {"pid": 9, "name": "node", "argv0": "/opt/homebrew/bin/agy"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(agy_pids(&info), vec![7, 9]);
+        assert!(agy_pids(&Value::Dict(Map::new())).is_empty());
     }
 
     #[cfg(unix)]

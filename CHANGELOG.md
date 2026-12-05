@@ -10,8 +10,12 @@
   (`cache/conversation_metadata.json`) can lag by a whole conversation, so it is
   read only when the database cannot be. Both are read again only when they
   change. The session ID Herdr's antigravity-cli integration reports is the
-  identity that keeps an owned name tied to one conversation; Herdr receives it
-  when agy is first prompted, so a resumed agy is named after its next prompt.
+  identity that keeps an owned name tied to one conversation. Herdr receives it
+  only when agy is prompted (agy runs no hook when it resumes a conversation),
+  so for an agy pane with no session the conversation comes from the
+  `presence/<conversationId>.lock` file its process holds open, found through
+  `pane.process_info` and `lsof` (`/proc` on Linux). A resumed agy, after a
+  restart or `agy -c`, is named before its first prompt.
 - Add full-text search: `/` on an empty query searches what every pane printed
   and every agent said, instead of row names. Claude and Codex panes are
   searched through their transcripts on disk, since full-screen agents leave

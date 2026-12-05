@@ -134,8 +134,8 @@ Herdr, never from the `OmO - <activity>` terminal title, which changes with
 every step. agy sets no terminal title, so agy tabs are named from the title in agy's
 summary database (`~/.gemini/antigravity-cli/conversation_summaries.db`, read
 with `sqlite3`), or the first line of the opening prompt until agy generates
-one; a resumed agy is named after its next prompt, when Herdr learns its
-session. Claude's local transcript supplies its generated title or first
+one. A resumed agy is named before its first prompt, from the conversation
+lock its process holds open. Claude's local transcript supplies its generated title or first
 human prompt when Herdr has no useful terminal title yet. No extra model
 requests are made.
 
