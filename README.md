@@ -131,9 +131,11 @@ an OpenCode tab keeps its name while OpenCode shows only `OpenCode`, before the
 session has a title. OmO tabs are named from the `omo_task` token that the
 [omo-herdr](https://github.com/mastertyko/omo-herdr) extension reports to
 Herdr, never from the `OmO - <activity>` terminal title, which changes with
-every step. agy sets no terminal title, so agy tabs are named from the title in
-agy's conversation index (`~/.gemini/antigravity-cli/cache/conversation_metadata.json`),
-or the first line of the opening prompt until agy generates one. Claude's local transcript supplies its generated title or first
+every step. agy sets no terminal title, so agy tabs are named from the title in agy's
+summary database (`~/.gemini/antigravity-cli/conversation_summaries.db`, read
+with `sqlite3`), or the first line of the opening prompt until agy generates
+one; a resumed agy is named after its next prompt, when Herdr learns its
+session. Claude's local transcript supplies its generated title or first
 human prompt when Herdr has no useful terminal title yet. No extra model
 requests are made.
 

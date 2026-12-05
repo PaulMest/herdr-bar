@@ -3,12 +3,15 @@
 ## Unreleased
 
 - Add Antigravity CLI (`agy`) as an `auto_titles` source. agy sets no terminal
-  title, so the title comes from agy's own conversation index
-  (`~/.gemini/antigravity-cli/cache/conversation_metadata.json`, under
-  `GEMINI_CLI_HOME` when set): its generated title, else the first line of the
-  opening prompt. The index is parsed again only when its modification time or
-  size changes. The session ID Herdr's antigravity-cli integration reports is
-  the identity that keeps an owned name tied to one conversation.
+  title, so the title comes from agy's summary database
+  (`~/.gemini/antigravity-cli/conversation_summaries.db`, under
+  `GEMINI_CLI_HOME` when set, read with the `sqlite3` command): its generated
+  title, else the first line of the opening prompt. agy's JSON index
+  (`cache/conversation_metadata.json`) can lag by a whole conversation, so it is
+  read only when the database cannot be. Both are read again only when they
+  change. The session ID Herdr's antigravity-cli integration reports is the
+  identity that keeps an owned name tied to one conversation; Herdr receives it
+  when agy is first prompted, so a resumed agy is named after its next prompt.
 - Add full-text search: `/` on an empty query searches what every pane printed
   and every agent said, instead of row names. Claude and Codex panes are
   searched through their transcripts on disk, since full-screen agents leave

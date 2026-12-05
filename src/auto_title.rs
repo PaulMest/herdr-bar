@@ -390,18 +390,37 @@ impl TranscriptReader {
     }
 }
 
-/// Antigravity CLI's conversation index, which holds the title it generates
-/// for each conversation. `GEMINI_CLI_HOME` moves the `.gemini` directory.
-pub fn agy_metadata_path() -> PathBuf {
+/// Antigravity CLI's data directory. `GEMINI_CLI_HOME` moves `.gemini`.
+pub fn agy_dir() -> PathBuf {
     let home = std::env::var("GEMINI_CLI_HOME").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| pyos::expanduser("~"));
-    PathBuf::from(home).join(".gemini").join("antigravity-cli").join("cache").join("conversation_metadata.json")
+    PathBuf::from(home).join(".gemini").join("antigravity-cli")
 }
 
-/// Titles from agy's conversation index, re-parsed only when the file changes.
+type Stamp = Option<(std::time::SystemTime, u64)>;
+
+fn stamp(path: &Path) -> Stamp {
+    std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
+}
+
+/// agy's title for a conversation, else the opening prompt's first line.
+fn agy_title(title: &Value, preview: &Value) -> String {
+    let title = title_of(title);
+    if !title.is_empty() {
+        return title;
+    }
+    preview.as_str().map(|p| title_str(first_line(pystr::strip(p)))).unwrap_or_default()
+}
+
+/// Titles agy keeps for its conversations, read again only when they change.
+///
+/// agy writes each conversation's summary to `conversation_summaries.db` as
+/// it goes. `cache/conversation_metadata.json` holds the same titles but can
+/// lag by a whole conversation, so it is read only when the database cannot
+/// be (no `sqlite3` on the PATH, or no database yet).
 pub struct AgyTitles {
-    /// None resolves the default path on each read, so `HOME` changes apply.
-    pub path: Option<PathBuf>,
-    stamp: Option<(std::time::SystemTime, u64)>,
+    /// None resolves the default directory on each read, so `HOME` changes apply.
+    pub dir: Option<PathBuf>,
+    stamps: Vec<Stamp>,
     titles: HashMap<String, String>,
 }
 
@@ -412,40 +431,74 @@ impl Default for AgyTitles {
 }
 
 impl AgyTitles {
-    pub fn new(path: Option<PathBuf>) -> AgyTitles {
-        AgyTitles { path, stamp: None, titles: HashMap::new() }
+    pub fn new(dir: Option<PathBuf>) -> AgyTitles {
+        AgyTitles { dir, stamps: Vec::new(), titles: HashMap::new() }
     }
 
-    /// The generated title, else the opening prompt's first line.
     pub fn title(&mut self, session_id: &str) -> String {
         if !is_session_id(session_id) {
             return String::new();
         }
-        let path = self.path.clone().unwrap_or_else(agy_metadata_path);
-        let stamp = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
-        if stamp != self.stamp {
-            self.titles.clear();
-            self.stamp = stamp;
-            if stamp.is_some() {
-                if let Ok(Value::Dict(index)) = std::fs::read(&path).map_err(|_| ()).and_then(|d| pyjson::loads_bytes(&d).map_err(|_| ())) {
-                    if let Some(Value::Dict(conversations)) = index.get("conversations") {
-                        for (id, entry) in conversations.iter() {
-                            let summary = entry.get("summary");
-                            let mut title = title_of(summary.get("Title"));
-                            if title.is_empty() {
-                                if let Some(preview) = summary.get("Preview").as_str() {
-                                    title = title_str(first_line(pystr::strip(preview)));
-                                }
-                            }
-                            if !title.is_empty() {
-                                self.titles.insert(id.to_string(), title);
-                            }
-                        }
-                    }
+        let dir = self.dir.clone().unwrap_or_else(agy_dir);
+        let database = dir.join("conversation_summaries.db");
+        let index = dir.join("cache").join("conversation_metadata.json");
+        // Writes land in the write-ahead log before the database file.
+        let stamps: Vec<Stamp> = [database.clone(), dir.join("conversation_summaries.db-wal"), index.clone()]
+            .iter()
+            .map(|p| stamp(p))
+            .collect();
+        if stamps != self.stamps {
+            self.stamps = stamps;
+            self.titles = Self::from_database(&database).unwrap_or_else(|| Self::from_index(&index));
+        }
+        self.titles.get(session_id).cloned().unwrap_or_default()
+    }
+
+    fn from_database(database: &Path) -> Option<HashMap<String, String>> {
+        if !database.is_file() {
+            return None;
+        }
+        let output = std::process::Command::new("sqlite3")
+            .arg("-readonly")
+            .arg("-json")
+            .arg(database)
+            .arg("SELECT conversation_id, title, preview FROM conversation_summaries")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let mut titles = HashMap::new();
+        if output.stdout.iter().all(u8::is_ascii_whitespace) {
+            return Some(titles); // sqlite3 prints nothing for an empty table
+        }
+        let Ok(Value::List(rows)) = pyjson::loads_bytes(&output.stdout) else { return None };
+        for row in &rows {
+            let Some(id) = row.get("conversation_id").as_str() else { continue };
+            let title = agy_title(row.get("title"), row.get("preview"));
+            if !title.is_empty() {
+                titles.insert(id.to_string(), title);
+            }
+        }
+        Some(titles)
+    }
+
+    fn from_index(index: &Path) -> HashMap<String, String> {
+        let mut titles = HashMap::new();
+        let Ok(data) = std::fs::read(index) else { return titles };
+        let Ok(Value::Dict(index)) = pyjson::loads_bytes(&data) else { return titles };
+        if let Some(Value::Dict(conversations)) = index.get("conversations") {
+            for (id, entry) in conversations.iter() {
+                let summary = entry.get("summary");
+                let title = agy_title(summary.get("Title"), summary.get("Preview"));
+                if !title.is_empty() {
+                    titles.insert(id.to_string(), title);
                 }
             }
         }
-        self.titles.get(session_id).cloned().unwrap_or_default()
+        titles
     }
 }
 
@@ -1496,11 +1549,35 @@ mod tests {
         fn restart(&mut self) {
             self.titles = AutoTitles::new();
             self.titles.reader = TranscriptReader::new(Some(vec![self.root.clone()]));
-            self.titles.agy = AgyTitles::new(Some(self.agy_index()));
+            self.titles.agy = AgyTitles::new(Some(self.agy_dir()));
+        }
+
+        fn agy_dir(&self) -> PathBuf {
+            self.temp.path().join("antigravity-cli")
         }
 
         fn agy_index(&self) -> PathBuf {
-            self.temp.path().join("gemini").join("conversation_metadata.json")
+            self.agy_dir().join("cache").join("conversation_metadata.json")
+        }
+
+        /// Write agy's summary database with one row for `SESSION`; false
+        /// when no `sqlite3` is available to write it.
+        fn agy_row(&self, title: &str, preview: &str) -> bool {
+            let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
+            let sql = format!(
+                "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '');
+                 INSERT OR REPLACE INTO conversation_summaries VALUES ({}, {}, {});",
+                quote(SESSION),
+                quote(title),
+                quote(preview)
+            );
+            std::fs::create_dir_all(self.agy_dir()).unwrap();
+            std::process::Command::new("sqlite3")
+                .arg(self.agy_dir().join("conversation_summaries.db"))
+                .arg(sql)
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
         }
 
         /// agy reports a UUID session id and no terminal title.
@@ -1836,6 +1913,23 @@ mod tests {
         t.apply();
         assert_eq!(t.calls().last().unwrap(), "Code Base Improvement Analysis, revised");
         assert!(!t.reader_called(), "Claude transcripts are not searched for agy");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_summary_database_wins_over_a_stale_index() {
+        let mut t = Titles::new();
+        t.agy();
+        // The JSON index has not caught up with this conversation yet.
+        t.agy_summary("", "");
+        if !t.agy_row("Current Time Inquiry", "What time is it?") {
+            return; // no sqlite3 on this machine
+        }
+        t.apply();
+        assert_eq!(t.calls(), vec!["Current Time Inquiry".to_string()]);
+        t.agy_row("Current Time Inquiry, revised", "What time is it?");
+        t.apply();
+        assert_eq!(t.calls().last().unwrap(), "Current Time Inquiry, revised");
     }
 
     #[cfg(unix)]
