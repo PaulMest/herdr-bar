@@ -390,6 +390,65 @@ impl TranscriptReader {
     }
 }
 
+/// Antigravity CLI's conversation index, which holds the title it generates
+/// for each conversation. `GEMINI_CLI_HOME` moves the `.gemini` directory.
+pub fn agy_metadata_path() -> PathBuf {
+    let home = std::env::var("GEMINI_CLI_HOME").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| pyos::expanduser("~"));
+    PathBuf::from(home).join(".gemini").join("antigravity-cli").join("cache").join("conversation_metadata.json")
+}
+
+/// Titles from agy's conversation index, re-parsed only when the file changes.
+pub struct AgyTitles {
+    /// None resolves the default path on each read, so `HOME` changes apply.
+    pub path: Option<PathBuf>,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    titles: HashMap<String, String>,
+}
+
+impl Default for AgyTitles {
+    fn default() -> Self {
+        AgyTitles::new(None)
+    }
+}
+
+impl AgyTitles {
+    pub fn new(path: Option<PathBuf>) -> AgyTitles {
+        AgyTitles { path, stamp: None, titles: HashMap::new() }
+    }
+
+    /// The generated title, else the opening prompt's first line.
+    pub fn title(&mut self, session_id: &str) -> String {
+        if !is_session_id(session_id) {
+            return String::new();
+        }
+        let path = self.path.clone().unwrap_or_else(agy_metadata_path);
+        let stamp = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        if stamp != self.stamp {
+            self.titles.clear();
+            self.stamp = stamp;
+            if stamp.is_some() {
+                if let Ok(Value::Dict(index)) = std::fs::read(&path).map_err(|_| ()).and_then(|d| pyjson::loads_bytes(&d).map_err(|_| ())) {
+                    if let Some(Value::Dict(conversations)) = index.get("conversations") {
+                        for (id, entry) in conversations.iter() {
+                            let summary = entry.get("summary");
+                            let mut title = title_of(summary.get("Title"));
+                            if title.is_empty() {
+                                if let Some(preview) = summary.get("Preview").as_str() {
+                                    title = title_str(first_line(pystr::strip(preview)));
+                                }
+                            }
+                            if !title.is_empty() {
+                                self.titles.insert(id.to_string(), title);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.titles.get(session_id).cloned().unwrap_or_default()
+    }
+}
+
 /// Case-insensitive match against an ASCII letter, as Python's re does it:
 /// simple case folding, plus the letters Unicode folds onto i, k and s.
 fn ci(c: char, lower: char) -> bool {
@@ -479,7 +538,7 @@ pub(crate) fn agent_title(agent: &Value, pane: &Value) -> String {
         }
     }
     let folded = pystr::casefold(&title);
-    let generic = ["", "codex", "claude", "claude code"];
+    let generic = ["", "codex", "claude", "claude code", "agy", "antigravity"];
     if generic.contains(&folded.as_str())
         || folded == pystr::casefold(&folder)
         || folded == pystr::casefold(cwd)
@@ -666,7 +725,7 @@ pub fn candidates(snapshot: &Value, owned: &Map, follow_new_sessions: bool) -> V
         }
         let session = first_truthy(&[agent.get("agent_session"), pane.get("agent_session")]);
         let kind = agent.get("agent");
-        let Some(kind_text) = kind.as_str().filter(|k| matches!(*k, "claude" | "codex" | "pi" | "omo" | "opencode")) else { continue };
+        let Some(kind_text) = kind.as_str().filter(|k| matches!(*k, "claude" | "codex" | "pi" | "omo" | "opencode" | "agy")) else { continue };
         let suggested = agent_title(agent, pane);
         let mut session_id: Option<String> = None;
         if session.truthy() {
@@ -745,6 +804,7 @@ pub struct AutoTitles {
     pub lowercase_titles: bool,
     pub follow_new_sessions: bool,
     pub reader: TranscriptReader,
+    pub agy: AgyTitles,
     pub owned: Map,
     pub state_dir: Option<PathBuf>,
 }
@@ -762,6 +822,7 @@ impl AutoTitles {
             lowercase_titles: false,
             follow_new_sessions: false,
             reader: TranscriptReader::default(),
+            agy: AgyTitles::default(),
             owned: Map::new(),
             state_dir: title_state_dir(),
         };
@@ -845,9 +906,13 @@ impl AutoTitles {
         self.reader.retain(&live);
         for (tab_id, candidate) in found {
             let mut title = candidate.suggested.clone();
-            if title.is_empty() && candidate.agent == "claude" {
+            if title.is_empty() {
                 if let Some(session) = &candidate.session {
-                    title = self.reader.title(session, str_or_empty(&candidate.cwd));
+                    match candidate.agent.as_str() {
+                        "claude" => title = self.reader.title(session, str_or_empty(&candidate.cwd)),
+                        "agy" => title = self.agy.title(session),
+                        _ => {}
+                    }
                 }
             }
             if self.lowercase_titles {
@@ -1431,6 +1496,38 @@ mod tests {
         fn restart(&mut self) {
             self.titles = AutoTitles::new();
             self.titles.reader = TranscriptReader::new(Some(vec![self.root.clone()]));
+            self.titles.agy = AgyTitles::new(Some(self.agy_index()));
+        }
+
+        fn agy_index(&self) -> PathBuf {
+            self.temp.path().join("gemini").join("conversation_metadata.json")
+        }
+
+        /// agy reports a UUID session id and no terminal title.
+        fn agy(&self) {
+            self.edit(|s| {
+                let agent = first(s, "agents");
+                agent.insert("agent", Value::str("agy"));
+                agent.insert("agent_session", json(&format!(r#"{{"agent": "agy", "kind": "id", "value": "{}"}}"#, SESSION)));
+            });
+        }
+
+        /// Rewrite agy's conversation index with one summary for `SESSION`.
+        fn agy_summary(&self, title: &str, preview: &str) {
+            let mut summary = Map::new();
+            summary.insert("ID", Value::str(SESSION));
+            summary.insert("Title", Value::str(title));
+            summary.insert("Preview", Value::str(preview));
+            let mut entry = Map::new();
+            entry.insert("summary", Value::Dict(summary));
+            let mut conversations = Map::new();
+            conversations.insert(SESSION, Value::Dict(entry));
+            conversations.insert("01e65686-554a-46a0-98df-ab0d8a43504e", json(r#"{"is_internal": true}"#));
+            let mut index = Map::new();
+            index.insert("conversations", Value::Dict(conversations));
+            let path = self.agy_index();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, pyjson::dumps(&Value::Dict(index), false)).unwrap();
         }
 
         /// What the transcript reader returns from now on.
@@ -1721,6 +1818,48 @@ mod tests {
         t.apply();
         assert_eq!(t.calls(), vec!["Repair login"]);
         assert!(!t.reader_called());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_title_comes_from_its_conversation_index() {
+        let mut t = Titles::new();
+        t.agy();
+        t.apply();
+        assert!(t.calls().is_empty(), "no index yet, so no title");
+        t.agy_summary("Code Base Improvement Analysis", "Can you analyze this code base?");
+        t.apply();
+        t.apply();
+        assert_eq!(t.calls(), vec!["Code Base Improvement Analysis".to_string()]);
+        // A longer title changes the file's size, so the index is read again.
+        t.agy_summary("Code Base Improvement Analysis, revised", "Can you analyze this code base?");
+        t.apply();
+        assert_eq!(t.calls().last().unwrap(), "Code Base Improvement Analysis, revised");
+        assert!(!t.reader_called(), "Claude transcripts are not searched for agy");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_without_a_generated_title_uses_the_first_line_of_its_prompt() {
+        let mut t = Titles::new();
+        t.agy();
+        t.agy_summary("", "Find recent Linear tickets\nand summarize them");
+        t.apply();
+        assert_eq!(t.calls(), vec!["Find recent Linear tickets".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_ignores_its_bare_name_and_unknown_sessions() {
+        let mut t = Titles::new();
+        t.agy();
+        t.agent("terminal_title_stripped", Value::str("Antigravity"));
+        t.agy_summary("", "");
+        t.apply();
+        t.agent("agent_session", json(r#"{"agent": "agy", "kind": "id", "value": "not-a-uuid"}"#));
+        t.agy_summary("Repair login", "");
+        t.apply();
+        assert!(t.calls().is_empty());
     }
 
     #[cfg(unix)]
